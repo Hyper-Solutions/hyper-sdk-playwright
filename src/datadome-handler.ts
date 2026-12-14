@@ -1,6 +1,9 @@
 import { Page, BrowserContext } from 'playwright';
 import { Session, generateSliderPayload, SliderInput, generateInterstitialPayload, InterstitialInput, generateTagsPayload, TagsInput, parseChallengeScriptUrl } from 'hyper-sdk-js';
 
+// How long to wait for the browser's own request for a challenge script
+const CHALLENGE_SCRIPT_TIMEOUT_MS = 10000;
+
 export interface DataDomeHandlerConfig {
     session: Session;
     ipAddress: string;
@@ -48,10 +51,14 @@ export class DataDomeHandler {
     private imagesPromise: Promise<void>;
     private resolveImages: (() => void) | null = null;
 
-    // Promise management for the challenge script, which DataDome sometimes
-    // serves from its own file instead of inlining it in the challenge page
-    private challengeScriptPromise: Promise<void>;
-    private resolveChallengeScript: (() => void) | null = null;
+    // Scripts the current challenge page loaded from the challenge host, by
+    // URL. DataDome sometimes serves the challenge script from its own file
+    // instead of inlining it in the challenge page, next to other scripts on
+    // the same host.
+    private challengeScripts: Map<string, string> = new Map();
+
+    // Callers waiting for the next script from the challenge host
+    private challengeScriptWaiters: Array<() => void> = [];
 
     constructor(config: DataDomeHandlerConfig) {
         this.session = config.session;
@@ -61,10 +68,6 @@ export class DataDomeHandler {
 
         this.imagesPromise = new Promise((resolve) => {
             this.resolveImages = resolve;
-        });
-
-        this.challengeScriptPromise = new Promise((resolve) => {
-            this.resolveChallengeScript = resolve;
         });
     }
 
@@ -90,7 +93,10 @@ export class DataDomeHandler {
                     this.userAgent = await page.evaluate(() => navigator.userAgent);
                 }
 
-                const script = await this.challengeScriptFor(this.captchaCapture.interstitialPageText);
+                const script = await this.challengeScriptFor(
+                    this.captchaCapture.interstitialPageText,
+                    this.captchaCapture.interstitialPageUrl,
+                );
 
                 const interstitialResult = await generateInterstitialPayload(this.session, new InterstitialInput(
                     this.userAgent,
@@ -246,28 +252,70 @@ export class DataDomeHandler {
     }
 
     /**
-     * Check if this is the challenge script, which DataDome sometimes serves
-     * from its own file rather than inlining it in the challenge page
+     * Check if this is a script from the challenge host. The challenge script
+     * is one of them when DataDome serves it from its own file rather than
+     * inlining it in the challenge page.
      */
     private isChallengeScriptRequest(requestUrl: string): boolean {
         return requestUrl.includes('ct.captcha-delivery.com/') && requestUrl.endsWith('.js');
     }
 
     /**
-     * Store the challenge script the browser just fetched. The page requests it
-     * itself, so there is no extra network traffic here.
+     * Store a script the browser just fetched from the challenge host. The page
+     * requests it itself, so there is no extra network traffic here.
      */
     private async handleChallengeScriptResponse(response: any, requestUrl: string): Promise<void> {
         if (!response.ok()) {
             return;
         }
 
-        this.captchaCapture.challengeScriptUrl = requestUrl;
-        this.captchaCapture.challengeScript = await response.text();
+        // Taken before the body is read, so a body that arrives after a newer
+        // challenge page started is not kept as one of that page's scripts.
+        const scripts = this.challengeScripts;
+        scripts.set(this.scriptRequestUrl(requestUrl, null), await response.text());
 
-        console.log(`[DataDomeHandler] Captured challenge script: ${requestUrl}`);
+        console.log(`[DataDomeHandler] Captured challenge host script: ${requestUrl}`);
 
-        this.resolveChallengeScript?.();
+        const waiters = this.challengeScriptWaiters;
+        this.challengeScriptWaiters = [];
+        waiters.forEach((wake) => wake());
+    }
+
+    /**
+     * Forget the scripts of the previous challenge page. Every challenge page
+     * loads its own script, and a URL is not guaranteed to keep serving the
+     * same one.
+     */
+    private forgetChallengeScripts(): void {
+        this.challengeScripts = new Map();
+        this.captchaCapture.challengeScriptUrl = null;
+        this.captchaCapture.challengeScript = null;
+    }
+
+    /**
+     * The URL the browser requests for a script tag's src on a page
+     */
+    private scriptRequestUrl(src: string, pageUrl: string | null): string {
+        try {
+            const url = new URL(src, pageUrl ?? undefined);
+            url.hash = '';
+            return url.href;
+        } catch {
+            return src;
+        }
+    }
+
+    /**
+     * Wait for the next script from the challenge host, at most timeoutMs
+     */
+    private nextChallengeScript(timeoutMs: number): Promise<void> {
+        return new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, timeoutMs);
+            this.challengeScriptWaiters.push(() => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
     }
 
     /**
@@ -276,27 +324,34 @@ export class DataDomeHandler {
      * DataDome switches between inlining the challenge script and serving it
      * from its own file per request. When the page inlines it there is nothing
      * to send. When it does not, the browser fetches the script itself, so we
-     * wait for that response rather than making our own request.
+     * wait for the response to the URL the page names rather than making our
+     * own request.
      */
-    private async challengeScriptFor(html: string | null): Promise<string | undefined> {
-        if (!html || !parseChallengeScriptUrl(html)) {
+    private async challengeScriptFor(html: string | null, pageUrl: string | null): Promise<string | undefined> {
+        const scriptSrc = html ? parseChallengeScriptUrl(html) : null;
+        if (!scriptSrc) {
             return undefined;
         }
 
-        if (!this.captchaCapture.challengeScript) {
-            // The script response normally lands well before the challenge
-            // submits, so this only guards against an unusual ordering.
-            await Promise.race([
-                this.challengeScriptPromise,
-                new Promise<void>((resolve) => setTimeout(resolve, 10000)),
-            ]);
+        const scriptUrl = this.scriptRequestUrl(scriptSrc, pageUrl);
+
+        // The script response normally lands well before the challenge
+        // submits, so this only guards against an unusual ordering.
+        const deadline = Date.now() + CHALLENGE_SCRIPT_TIMEOUT_MS;
+        while (!this.challengeScripts.has(scriptUrl) && Date.now() < deadline) {
+            await this.nextChallengeScript(deadline - Date.now());
         }
 
-        if (!this.captchaCapture.challengeScript) {
-            console.warn('[DataDomeHandler] Challenge script was not captured in time');
+        const script = this.challengeScripts.get(scriptUrl);
+        if (script === undefined) {
+            console.warn(`[DataDomeHandler] Challenge script was not captured in time: ${scriptUrl}`);
+            return undefined;
         }
 
-        return this.captchaCapture.challengeScript ?? undefined;
+        this.captchaCapture.challengeScriptUrl = scriptUrl;
+        this.captchaCapture.challengeScript = script;
+
+        return script;
     }
 
     /**
@@ -360,6 +415,7 @@ export class DataDomeHandler {
         try {
             this.isProcessing = true;
             this.captchaCapture.captchaPageUrl = responseUrl;
+            this.forgetChallengeScripts();
             console.log(`[DataDomeHandler] Captcha page detected: ${responseUrl}`);
 
             // Get the response text early - we'll need it for both noPuzzle check and slider payload
@@ -454,7 +510,7 @@ export class DataDomeHandler {
             // Generate device check link
             console.log('[DataDomeHandler] Generating device check link...');
 
-            const script = await this.challengeScriptFor(responseText);
+            const script = await this.challengeScriptFor(responseText, responseUrl);
 
             const sliderResult = await generateSliderPayload(this.session, new SliderInput(
                 this.userAgent,
@@ -509,6 +565,7 @@ export class DataDomeHandler {
 
             // Save the interstitial page URL and response text
             this.captchaCapture.interstitialPageUrl = responseUrl;
+            this.forgetChallengeScripts();
             this.captchaCapture.interstitialPageText = await response.text();
 
             console.log(`[DataDomeHandler] Interstitial page detected: ${responseUrl}`);
@@ -665,8 +722,6 @@ export class DataDomeHandler {
             this.resolveImages = resolve;
         });
 
-        this.challengeScriptPromise = new Promise((resolve) => {
-            this.resolveChallengeScript = resolve;
-        });
+        this.challengeScripts = new Map();
     }
 }
